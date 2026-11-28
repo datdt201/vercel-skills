@@ -2,7 +2,7 @@ import * as p from '@clack/prompts';
 import { pc } from './color.ts';
 import { existsSync } from 'fs';
 import { homedir } from 'os';
-import { sep, join, dirname, relative, isAbsolute, basename } from 'path';
+import { sep, join, dirname, relative, isAbsolute, basename, resolve } from 'path';
 import {
   parseSource,
   getOwnerRepo,
@@ -19,6 +19,7 @@ import { cloneRepo, cleanupTempDir, getHeadCommit } from './git.ts';
 import { discoverSkills, getSkillDisplayName, filterSkills } from './skills.ts';
 import {
   installSkillForAgent,
+  installSkillInDirectory,
   installBlobSkillForAgent,
   isSkillInstalled,
   getCanonicalPath,
@@ -734,6 +735,7 @@ const version = packageJson.version;
 setVersion(version);
 
 export interface AddOptions {
+  dir?: string;
   global?: boolean;
   agent?: string[];
   yes?: boolean;
@@ -2576,10 +2578,10 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     options.agent?.includes('*') ? [] : ((options.agent as AgentType[] | undefined) ?? [])
   );
 
-  // --all implies --skill '*' and --agent '*' and -y
+  // --all selects every skill and defaults to all agents for agent installs.
   if (options.all) {
     options.skill = ['*'];
-    options.agent = ['*'];
+    if (options.dir === undefined) options.agent = ['*'];
     options.yes = true;
   }
 
@@ -2588,7 +2590,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
   if (agentResult.isAgent) {
     options.yes = true;
     // Auto-select the detected agent + universal agents (unless user explicitly specified agents)
-    if (!options.agent || options.agent.length === 0) {
+    if (options.dir === undefined && (!options.agent || options.agent.length === 0)) {
       const mappedAgent = getAgentType(agentResult.agent.name);
       if (mappedAgent) {
         options.agent = ensureUniversalAgents([mappedAgent]);
@@ -2682,7 +2684,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
     // Handle arbitrary URLs by trying well-known discovery first, then
     // falling back to a direct SKILL.md/archive download.
-    if (parsed.type === 'well-known') {
+    if (parsed.type === 'well-known' && options.dir === undefined) {
       if (jsonMode) {
         // The well-known flow has its own prompts and exit paths that do not
         // feed the JSON accumulator yet.
@@ -2723,11 +2725,15 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       spinner.stop('Local path validated');
     }
 
-    const resolved = await resolveSkills(
-      parsed,
-      { includeInternal, fullDepth: options.fullDepth, requestedSkills: options.skill },
-      spinner
-    );
+    const resolved =
+      (options.dir !== undefined &&
+        parsed.type === 'well-known' &&
+        (await resolveWellKnownSkills(parsed.url, includeInternal))) ||
+      (await resolveSkills(
+        parsed,
+        { includeInternal, fullDepth: options.fullDepth, requestedSkills: options.skill },
+        spinner
+      ));
     // Notion is staged as a local dir; lock each skill to the page or pack it came from.
     if (notionDownloads) resolved.downloads = notionDownloads;
     const { skills, blobResult } = resolved;
@@ -2900,19 +2906,6 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       selectedSkills = selected as Skill[];
     }
 
-    // Kick off the security audit only after GitHub has positively confirmed
-    // that this is a public repository. Private and unknown repositories must
-    // not send their names or skill names to the audit service.
-    // Capture the upstream names now: `selectedSkills` is renamed below, before
-    // this callback runs, and a local --rename alias must not leave the machine.
-    const ownerRepoForAudit = getOwnerRepo(parsed);
-    const auditSlugs = selectedSkills.map(sourceSkillName);
-    const auditPromise = ownerRepoForAudit
-      ? repoPrivacyPromise.then((isPrivate) =>
-          isPrivate === false ? fetchAuditData(ownerRepoForAudit, auditSlugs) : null
-        )
-      : Promise.resolve(null);
-
     try {
       selectedSkills = applyRename(selectedSkills, options.rename);
     } catch (error) {
@@ -2920,6 +2913,59 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       await cleanup(tempDir);
       emitJsonAndExit(1, error instanceof Error ? error.message : String(error));
     }
+
+    if (options.dir !== undefined) {
+      const directory = resolve(options.dir);
+      if (!options.yes) {
+        const confirmed = await p.confirm({
+          message: `Copy ${selectedSkills.length} skill(s) into ${directory}?`,
+        });
+        if (isCancelled(confirmed) || !confirmed) return;
+      }
+
+      for (const skill of selectedSkills) {
+        const name = getSkillDisplayName(skill);
+        try {
+          const files = isWellKnownSourceSkill(skill)
+            ? skill.wellKnown.files
+            : blobResult && 'files' in skill
+              ? (skill as BlobSkill).files.map(({ path, contents }) => [path, contents] as const)
+              : undefined;
+          const path = await installSkillInDirectory(skill, directory, files);
+          p.log.success(`${name} → ${path}`);
+          if (jsonMode) {
+            jsonResults.push({
+              name,
+              status: 'installed',
+              source: getOwnerRepo(parsed) ?? parsed.localPath ?? parsed.url,
+              ref: parsed.ref ?? null,
+              path,
+              mode: 'copy',
+              agents: [],
+            });
+          }
+        } catch (error) {
+          const message = error instanceof Error ? formatError(error) : String(error);
+          p.log.error(`${name}: ${message}`);
+          if (jsonMode) jsonResults.push({ name, status: 'failed', error: message });
+          process.exitCode = 1;
+        }
+      }
+      emitJson();
+      return;
+    }
+
+    // Kick off the security audit only after GitHub has positively confirmed
+    // that this is a public repository. Private and unknown repositories must
+    // not send their names or skill names to the audit service.
+    // Use upstream names so local --rename aliases stay on the machine.
+    const ownerRepoForAudit = getOwnerRepo(parsed);
+    const auditSlugs = selectedSkills.map(sourceSkillName);
+    const auditPromise = ownerRepoForAudit
+      ? repoPrivacyPromise.then((isPrivate) =>
+          isPrivate === false ? fetchAuditData(ownerRepoForAudit, auditSlugs) : null
+        )
+      : Promise.resolve(null);
 
     let targetAgents: AgentType[];
     const validAgents = Object.keys(agents);
@@ -3690,6 +3736,7 @@ const ADD_OPTIONS = {
   copy: { type: 'boolean' },
   subagent: { type: 'list', value: 'a subagent name' },
   rename: { type: 'string', value: 'a skill name' },
+  dir: { type: 'string', value: 'a directory path' },
 } as const;
 
 // Parse command line options from args array. Unknown options are ignored:
@@ -3712,6 +3759,21 @@ export function parseAddOptions(args: string[]): {
     copy: values.copy,
     subagent: values.subagent,
   };
+
+  if (values.dir?.length) {
+    options.dir = values.dir[0];
+    if (values.dir.length > 1) {
+      errors.push(diagnostics.SKILLS_DUPLICATE_OPTION({ option: '--dir' }));
+    }
+    if (values.global || values.agent || values.subagent) {
+      errors.push(
+        diagnostics.SKILLS_INVALID_OPTION_VALUE({
+          option: '--dir',
+          expected: 'a standalone destination without --global, --agent, or --subagent',
+        })
+      );
+    }
+  }
 
   const rename = values.rename?.at(-1);
   if (rename !== undefined) {
