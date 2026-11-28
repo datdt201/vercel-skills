@@ -73,15 +73,25 @@ For GitHub tree lookups, `skills` first tries the API anonymously, then an expli
 | `-s, --skill <skills...>` | Install specific skills by name (use `'*'` for all skills)                                                                                                  |
 | `-l, --list`              | List available skills without installing                                                                                                                    |
 | `--copy`                  | Copy files instead of symlinking to agent directories                                                                                                       |
+| `--dir <path>`            | Copy skills directly into a custom directory                                                                                                               |
 | `--rename <name>`         | Install the one selected skill under a new name (see [Renaming a skill](#renaming-a-skill))                                                                 |
 | `-y, --yes`               | Skip all confirmation prompts                                                                                                                               |
 | `--all`                   | Install all skills to all agents without prompts                                                                                                            |
+
+With `--dir`, each skill is copied into `<path>/<skill-name>/`. Relative paths are
+resolved from the current working directory, and missing directories are created.
+Custom installs have no agent links or lock file entries. They can be refreshed
+by rerunning the command. Use `--dir` without `--global`, `--agent`, or
+`--subagent`. With `--all`, every available skill is copied to the chosen folder.
 
 ### Examples
 
 ```bash
 # List skills in a repository
 npx skills add vercel-labs/agent-skills --list
+
+# Copy a skill into a custom folder
+npx skills add vercel-labs/agent-skills --skill frontend-design --dir ./custom-skills -y
 
 # Install specific skills
 npx skills add vercel-labs/agent-skills --skill frontend-design --skill skill-creator

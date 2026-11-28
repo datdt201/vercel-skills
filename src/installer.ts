@@ -1,5 +1,7 @@
 import {
   mkdir,
+  mkdtemp,
+  rename,
   cp,
   access,
   readdir,
@@ -297,6 +299,71 @@ async function createSymlink(target: string, linkPath: string): Promise<boolean>
   } catch (error) {
     if (diagnostics.SKILLS_CATEGORY_DIR_CONFLICT.is(error)) throw error;
     return false;
+  }
+}
+
+/** Copy a skill directly into a user-selected skills directory. */
+export async function installSkillInDirectory(
+  skill: Skill,
+  directory: string,
+  files?: Iterable<readonly [string, string | Uint8Array]>
+): Promise<string> {
+  const destination = join(directory, sanitizeName(skill.name || basename(skill.path)));
+  if (!files && resolve(skill.path) === destination) return destination;
+
+  // Resolve existing ancestors so a destination reached via a symlink cannot
+  // overlap a local source. The final component is replaced, not followed.
+  if (!files) {
+    let ancestor = directory;
+    while (!existsSync(ancestor)) ancestor = dirname(ancestor);
+    const physicalDestination = join(await realpath(ancestor), relative(ancestor, destination));
+    const physicalSource = await realpath(skill.path);
+    if (physicalSource === physicalDestination) return destination;
+    if (
+      pathsOverlap(skill.path, destination) ||
+      pathsOverlap(physicalSource, physicalDestination)
+    ) {
+      throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
+        option: '--dir',
+        expected: 'a destination that does not overlap the source skill',
+      });
+    }
+  }
+
+  await mkdir(directory, { recursive: true });
+  const staging = await mkdtemp(join(directory, '.skills-install-'));
+  try {
+    if (files) {
+      for (const [file, content] of files) {
+        const path = join(staging, file);
+        if (!isPathSafe(staging, path)) continue;
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, content);
+      }
+    } else {
+      await copyDirectory(skill.path, staging);
+    }
+    if (skill.renamedFrom) await setInstalledSkillName(staging, skill.name);
+    await assertNotCategoryDir(destination);
+    const existing = await lstat(destination).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    const existingSkill =
+      existing?.isDirectory() &&
+      (await lstat(join(destination, 'SKILL.md')).catch(() => undefined))?.isFile();
+    if (existing && !existingSkill) {
+      throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
+        option: '--dir',
+        expected: `a destination where ${destination} is absent or an existing skill directory`,
+      });
+    }
+    await chmod(staging, 0o777 & ~process.umask());
+    if (existing) await rm(destination, { recursive: true, force: true });
+    await rename(staging, destination);
+    return destination;
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
 }
 
