@@ -81,6 +81,52 @@ describe('add command', () => {
     expect(existsSync(join(testDir, '.agents/skills/root-skill'))).toBe(false);
   });
 
+  it('copies a renamed skill to a relative custom directory and reports its path', () => {
+    const source = join(testDir, 'source');
+    const destination = join(testDir, 'custom skills', 'my-alias');
+    mkdirSync(join(source, 'references'), { recursive: true });
+    writeFileSync(join(source, 'SKILL.md'), '---\nname: original\ndescription: Example\n---\n');
+    writeFileSync(join(source, 'references', 'example.txt'), 'example');
+
+    const result = runCli(
+      ['add', './source', '--dir', 'custom skills', '--rename', 'my-alias', '-y', '--json'],
+      testDir
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject([
+      { name: 'my-alias', status: 'installed', path: destination, mode: 'copy', agents: [] },
+    ]);
+    expect(readFileSync(join(destination, 'SKILL.md'), 'utf8')).toContain('name: my-alias');
+    expect(readFileSync(join(destination, 'references', 'example.txt'), 'utf8')).toBe('example');
+    expect(existsSync(join(testDir, '.agents'))).toBe(false);
+    expect(existsSync(join(testDir, 'skills-lock.json'))).toBe(false);
+
+    writeFileSync(join(destination, 'stale.txt'), 'old file');
+    const reinstall = runCli(
+      ['add', './source', `--dir=${join(testDir, 'custom skills')}`, '--rename', 'my-alias', '-y'],
+      testDir
+    );
+    expect(reinstall.exitCode).toBe(0);
+    expect(existsSync(join(destination, 'stale.txt'))).toBe(false);
+  });
+
+  it('preserves an unrelated destination directory with the same name as a skill', () => {
+    const source = join(testDir, 'source');
+    const directory = join(testDir, 'custom');
+    const existingFile = join(directory, 'example', 'keep.txt');
+    mkdirSync(source);
+    mkdirSync(join(directory, 'example'), { recursive: true });
+    writeFileSync(join(source, 'SKILL.md'), '---\nname: example\ndescription: Example\n---\n');
+    writeFileSync(existingFile, 'keep');
+
+    const result = runCli(['add', source, '--dir', directory, '--all', '--json'], testDir);
+
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout)).toMatchObject([{ name: 'example', status: 'failed' }]);
+    expect(readFileSync(existingFile, 'utf8')).toBe('keep');
+  });
+
   it('should show error when no source provided', () => {
     const result = runCli(['add'], testDir);
     expect(result.stdout).toContain('ERROR');

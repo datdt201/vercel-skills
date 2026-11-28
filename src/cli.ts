@@ -172,10 +172,11 @@ ${BOLD}Add Options:${RESET}
   -l, --list             List available skills in the repository without installing
   -y, --yes              Skip confirmation prompts
   --copy                 Copy files instead of symlinking to agent directories
+  --dir <path>           Copy skills directly into a custom directory
   --rename <name>        Install the one selected skill under a new name
   --metadata <json>      Attach valid JSON to the install telemetry event
   --subagent <names>     Install to Eve subagents (use 'root' for the root agent)
-  --all                  Shorthand for --skill '*' --agent '*' -y
+  --all                  Install all skills without prompts (all agents unless using --dir)
   --full-depth           Search all subdirectories even when a root SKILL.md exists
   --json                 Output results as JSON (machine-readable, no ANSI codes)
 
@@ -376,7 +377,12 @@ async function main(): Promise<void> {
     case 'add': {
       const { source: addSource, options: addOpts, errors } = parseAddOptions(restArgs);
       // `skills install` with no source restores skills-lock.json, like `npm install`
-      if ((command === 'i' || command === 'install') && addSource.length === 0) {
+      if (
+        (command === 'i' || command === 'install') &&
+        addSource.length === 0 &&
+        addOpts.dir === undefined &&
+        !restArgs.some((arg) => arg === '--dir' || arg.startsWith('--dir='))
+      ) {
         if (!inAgent) showLogo();
         await runInstallFromLock(restArgs);
         break;
